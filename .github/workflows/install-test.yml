@@ -1,0 +1,73 @@
+name: Verify H5 installation in isolated ARM64 root
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/install-test.yml']
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: r2
+          persist-credentials: false
+      - name: Restore exact R2 disk and verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.5.0-r2 -p '*.img.xz'
+          echo 'dc6d1d11d365a7d019ba16f1c0cef33debf986fdb3ac463ed9cc8949d2504dfb  Tribox-H5-0.5.0-r2.img.xz' | sha256sum -c -
+          xz -d Tribox-H5-0.5.0-r2.img.xz
+          mv *.img card
+          echo '9bd0c5cab4a62de141c064133a2b65fc42d1c437d6ee1e73f3ac176bd90a645d  card' | sha256sum -c -
+      - name: Check filesystem and test package install on a disposable copy
+        run: |
+          set -euo pipefail
+          dd if=card of=root.img bs=1M skip=4 status=none
+          rm card
+          sudo e2fsck -fn root.img || echo "Filesystem needs review"
+          truncate -s 9G root.img
+          sudo e2fsck -fy root.img || test $? = 1
+          sudo resize2fs root.img
+          mkdir root
+          sudo mount -o loop root.img root
+          sudo mount -t proc proc root/proc
+          sudo mount -t sysfs -o ro sysfs root/sys
+          sudo mount --bind /dev root/dev
+          sudo rm -f root/etc/resolv.conf
+          sudo cp -L /etc/resolv.conf root/etc/resolv.conf
+          printf '#!/bin/sh\nexit 101\n' | sudo tee root/usr/sbin/policy-rc.d >/dev/null
+          sudo chmod +x root/usr/sbin/policy-rc.d
+          sudo mkdir -p root/var/lib/tribox-firstboot
+          sudo chmod 700 root/var/lib/tribox-firstboot
+          sudo chroot root /usr/bin/python3 -u - <<'PY'
+          import os,sys,subprocess,pathlib
+          os.umask(0o077)
+          os.chdir('/usr/lib/tribox-firstboot')
+          sys.path.insert(0,os.getcwd())
+          import setup as s
+          for p in pathlib.Path('/var/lib/apt/lists').glob('*_*'):
+              if p.is_file() and p.name.endswith(('_Packages','_InRelease')) and p.open('rb').read(1)==bytes(1):p.unlink()
+          real=s.run
+          def cmd(*args,**kw):
+              print('Step:',args[:3])
+              if args[0]=='systemctl' and args[1] in ['daemon-reload','is-active','start']:return ''
+              if args[0]=='systemctl' and '--now' in args:args=tuple(x for x in args if x!='--now')
+              if args[0].endswith('wait-home'):raise SystemExit('Unexpected launcher call')
+              try:return real(*args,**kw)
+              except subprocess.CalledProcessError as e:print(e.stderr);raise
+          s.run=cmd
+          def state(status):
+              print(status)
+              if status.startswith('Opening your home'):
+                  assert pathlib.Path('/var/lib/tribox-tv/.local/share/tribox-tv/owner.json').is_file()
+                  print('Verified profile and system packages. No physical display or systemd boot in chroot.')
+                  sys.exit(0)
+          try:s.provision(state,('Test','test@example.org','1234','','',False))
+          finally:
+              log=s.STATE/'install.log'
+              if log.exists():print(log.read_text(errors='replace')[-3500:])
+          PY
