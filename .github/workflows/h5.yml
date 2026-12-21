@@ -1,0 +1,32 @@
+name: Publish verified H5 bootstrap
+on:
+  push:
+    branches: [main]
+    paths: ['images/0.5.0/READY']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the compressed and raw disk image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat images/0.5.0/h5-??? > Tribox-H5-0.5.0.img.xz
+          sha256sum -c Tribox-H5-0.5.0.img.xz.sha256
+          xz -dc Tribox-H5-0.5.0.img.xz | sha256sum | grep -q '^e5cf698b569fd6b2e119ccbcd524726fb279aa789ca7d679532ead99591bc42a '
+      - name: Publish to this private repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.5.0 Tribox-H5-0.5.0.img.xz Tribox-H5-0.5.0.img.xz.sha256 --target "$GITHUB_SHA" --prerelease --title "Tribox H5 0.5.0 • hardware test" --notes "Download Tribox-H5-0.5.0.img.xz and select Flash from file in balenaEtcher. Use a spare card. Physical H5 boot remains unverified."
+          mkdir -p verify
+          gh release download v0.5.0 -p 'Tribox-H5-0.5.0.img.xz' -D verify
+          cd verify
+          sha256sum -c ../Tribox-H5-0.5.0.img.xz.sha256
