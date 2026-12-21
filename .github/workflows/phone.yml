@@ -1,0 +1,48 @@
+name: Check phone setup and publish H5 revision 2
+on:
+  push:
+    branches: [main]
+    paths: ['r2/**', '.github/workflows/phone.yml']
+permissions:
+  contents: write
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: r2
+          persist-credentials: false
+      - name: Rebuild from verified image
+        working-directory: r2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v0.5.0 -p 'Tribox-H5-0.5.0.img.xz'
+          echo '5bc8fefc35d59b37e5c3a219859b94f57133b3e2d86f4041fab07ff138b5010b  Tribox-H5-0.5.0.img.xz' | sha256sum -c -
+          xz -dc Tribox-H5-0.5.0.img.xz > Tribox-H5-0.5.0-r2.img
+          python3 repair.py Tribox-H5-0.5.0-r2.img
+          echo '9bd0c5cab4a62de141c064133a2b65fc42d1c437d6ee1e73f3ac176bd90a645d  Tribox-H5-0.5.0-r2.img' | sha256sum -c -
+      - name: Test old and corrected phone forms in Chrome
+        working-directory: r2
+        run: python3 regression.py --chrome
+      - name: Compress and compare
+        working-directory: r2
+        run: |
+          set -euo pipefail
+          xz -T2 -4 -k Tribox-H5-0.5.0-r2.img
+          xz -dc Tribox-H5-0.5.0-r2.img.xz | cmp - Tribox-H5-0.5.0-r2.img
+          sha256sum Tribox-H5-0.5.0-r2.img.xz | tee Tribox-H5-0.5.0-r2.img.xz.sha256
+      - name: Upload and check saved download
+        working-directory: r2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create v0.5.0-r2 Tribox-H5-0.5.0-r2.img.xz Tribox-H5-0.5.0-r2.img.xz.sha256 --target "$GITHUB_SHA" --prerelease --title 'Tribox H5 0.5.0 R2 • phone setup repair' --notes 'Flash the .img.xz to a spare card. Connect Ethernet, scan the TV QR code, create the local owner profile and choose Wi-Fi. Use a trusted home network because the local setup page uses HTTP. Pressing Enter on the TV skips profile setup. Same 0.5.0 firmware. Physical board verification pending.'
+          mkdir verify
+          gh release download v0.5.0-r2 -p '*.img.xz' -D verify
+          cd verify
+          sha256sum -c ../Tribox-H5-0.5.0-r2.img.xz.sha256
