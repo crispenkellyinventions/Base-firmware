@@ -1,0 +1,22 @@
+import setup as s
+import pathlib,subprocess,sys,json,time
+assert s.installed()
+def fail(*a): raise AssertionError('Retry attempted another firmware download')
+s.fetch=fail
+def progress(msg):print(msg,flush=True)
+try:
+    s.provision(progress,('Test','test@example.org','1234','','',False))
+    assert json.loads(pathlib.Path('/var/lib/tribox-tv/.local/share/tribox-tv/owner.json').read_text())['name']=='Test'
+    for service in ['NetworkManager.service','tribox-update.timer','tribox-tv.service']:
+        assert s.run('systemctl','is-active',service)=='active'
+    assert (s.STATE/'complete').exists()
+    print('Setup completed with visible home')
+    s.run('systemctl','restart','tribox-tv.service')
+    s.run('/usr/lib/tribox-tv/wait-home',timeout=85)
+    assert pathlib.Path('/run/tribox-tv/visible').exists()
+    (s.STATE/'resume-tested').touch()
+    time.sleep(16)
+    assert s.run('systemctl','is-active','tribox-tv.service')=='active'
+    (s.STATE/'stable').touch()
+finally:
+    subprocess.run(['journalctl','-b','-u','tribox-tv.service','-n','55','--no-pager'])
