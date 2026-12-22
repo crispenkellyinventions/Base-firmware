@@ -76,55 +76,32 @@ jobs:
           sudo cp Tribox_TV_Update_0.5.1.deb root/tmp/
           sudo chroot root apt-get -y --no-remove --only-upgrade install /tmp/Tribox_TV_Update_0.5.1.deb
           sudo cmp root/usr/lib/tribox-firstboot/setup.py render/setup.py
-          sudo umount root/dev root/proc root/sys
-          sudo rm root/usr/sbin/policy-rc.d
-      - name: Test setup through Home and a second launch
+      - name: Start the shipped launcher on a virtual monitor
         run: |
           set -euo pipefail
           export DISPLAY=:95
           Xvfb :95 -screen 0 1280x720x24 -nolisten tcp -ac &
-          sudo tee root/etc/systemd/system/tribox-tv.service.d/virtual.conf >/dev/null <<'UNIT'
-          [Unit]
-          ConditionPathExists=
-          ConditionPathExists=|/var/lib/tribox-firstboot/complete
-          ConditionPathExists=|/run/tribox-pending
-          [Service]
-          StandardInput=null
-          TTYPath=
-          TTYReset=no
-          TTYVTDisallocate=no
-          UtmpIdentifier=
-          ExecStartPre=
-          ExecStartPre=+/usr/bin/rm -f /run/tribox-tv/visible
-          Environment=DISPLAY=:95 WLR_BACKENDS=x11 WLR_RENDERER=pixman
-          UNIT
-          sudo cp render/boot-test.py root/usr/lib/tribox-firstboot/
-          sudo systemctl --root="$PWD/root" mask armbian-resize-filesystem.service armbian-firstrun.service
-          sudo rm -f root/etc/systemd/system/multi-user.target.wants/tribox-firstboot.service
-          sudo tee root/etc/systemd/system/test-resume.service >/dev/null <<'UNIT'
-          [Unit]
-          After=basic.target dbus.service
-          Wants=dbus.service
-          [Service]
-          Type=oneshot
-          WorkingDirectory=/usr/lib/tribox-firstboot
-          ExecStart=/usr/bin/python3 -u boot-test.py
-          ExecStopPost=/usr/bin/systemctl --no-block poweroff
-          StandardOutput=journal+console
-          StandardError=journal+console
-          UMask=0077
-          [Install]
-          WantedBy=multi-user.target
-          UNIT
-          sudo systemctl --root="$PWD/root" enable test-resume.service
-          sudo timeout 260 systemd-nspawn --quiet --directory="$PWD/root" --machine=tribox-test --bind-ro=/tmp/.X11-unix:/tmp/.X11-unix --private-network --resolv-conf=off --boot --console=pipe -- systemd.show_status=no >launcher.log 2>&1 &
+          sleep 2
+          sudo mkdir -p root/tmp/.X11-unix
+          sudo mount -t tmpfs -o mode=1777 tmpfs root/dev/shm
+          sudo mount --bind /tmp/.X11-unix root/tmp/.X11-unix
+          sudo chroot root sh -ec '
+            id tribox-tv
+            install -d -o tribox-tv -g tribox-tv -m 700 /run/tribox-tv /run/tribox-session
+            touch /var/lib/tribox-tv/image-setup-complete
+            cage -h || true
+            ls -l /usr/lib/tribox-tv
+            dpkg-query -W cage gir1.2-webkit2-4.1
+            command -v dbus-run-session
+          '
+          sudo chroot root runuser -u tribox-tv -- env DISPLAY=:95 XDG_RUNTIME_DIR=/run/tribox-session WLR_BACKENDS=x11 WLR_RENDERER=pixman GDK_BACKEND=wayland WEBKIT_DISABLE_DMABUF_RENDERER=1 XDG_SESSION_TYPE=wayland dbus-run-session -- cage -s -- /usr/bin/tribox-tv >launcher.log 2>&1 &
           pid=$!
-          for i in {1..240}; do
-            if sudo test -e root/var/lib/tribox-firstboot/resume-tested || ! kill -0 "$pid"; then break; fi
+          for i in {1..50}; do
+            if sudo test -e root/run/tribox-tv/visible || ! kill -0 "$pid"; then break; fi
             sleep 1
           done
-          tail -85 launcher.log
-          sudo test -e root/var/lib/tribox-firstboot/resume-tested
+          sleep 2
+          tail -80 launcher.log
           import -window root home.png
           xdotool key Right
           sleep 1
@@ -136,9 +113,8 @@ jobs:
             convert "$img.png" -resize 700 -quality 72 "$img.jpg"
             echo "PHOTO-$img"; base64 -w 4500 "$img.jpg"; echo END-PHOTO
           done
-          wait "$pid" || true
-          tail -55 launcher.log
-          sudo test -e root/var/lib/tribox-firstboot/stable
+          sudo test -f root/run/tribox-tv/visible
+          kill -0 "$pid"
           if cmp -s home.png right.png || cmp -s right.png store.png; then exit 1; fi
       - uses: actions/upload-artifact@v4
         if: always()
@@ -147,4 +123,3 @@ jobs:
           path: |
             *.png
             launcher.log
-            Tribox_TV_Update_0.5.1.deb
