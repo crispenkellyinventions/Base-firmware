@@ -36,6 +36,7 @@ jobs:
           install -m755 render/tribox.py pkg/usr/lib/tribox-tv/tribox.py
           install -m644 render/setup.py pkg/usr/lib/tribox-tv/resume-r3.py
           echo 0.5.1 > pkg/usr/lib/tribox-tv/version.txt
+          sed -i 's/--why=TV playback/"--why=TV playback"/' pkg/usr/lib/systemd/system/tribox-keep-awake.service
           sh -n pkg/DEBIAN/postinst
           if test -f pkg/DEBIAN/md5sums; then (cd pkg && find . -type f ! -path './DEBIAN/*' -printf '%P\0' | LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums); fi
           find pkg -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
@@ -143,7 +144,7 @@ jobs:
             echo "PHOTO-$img"; base64 -w 4500 "$img.jpg"; echo END-PHOTO
           done
           wait "$pid" || true
-          sudo tail -60 root/var/log/test-home.log
+          sudo tail -90 root/var/log/test-home.log
           sudo test -e root/var/lib/tribox-firstboot/stable
           if cmp -s home.png right.png || cmp -s right.png store.png; then exit 1; fi
       - uses: actions/upload-artifact@v4

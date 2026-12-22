@@ -12,7 +12,7 @@ try:
     threading.Thread(target=monitor,daemon=True).start()
     s.provision(progress,('Test','test@example.org','1234','','',False))
     assert json.loads(pathlib.Path('/var/lib/tribox-tv/.local/share/tribox-tv/owner.json').read_text())['name']=='Test'
-    for service in ['NetworkManager.service','tribox-update.timer','tribox-tv.service']:
+    for service in ['NetworkManager.service','tribox-update.timer','tribox-tv.service','tribox-keep-awake.service']:
         assert s.run('systemctl','is-active',service)=='active'
     assert (s.STATE/'complete').exists()
     print('Setup completed with visible home')
@@ -22,6 +22,8 @@ try:
     (s.STATE/'resume-tested').touch()
     time.sleep(16)
     assert s.run('systemctl','is-active','tribox-tv.service')=='active'
+    assert s.run('systemctl','is-active','tribox-keep-awake.service')=='active'
+    print("PASS: setup completed, Home visible twice, TV and keep-awake active")
     (s.STATE/'stable').touch()
 finally:
     import traceback
