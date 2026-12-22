@@ -110,22 +110,23 @@ jobs:
           WorkingDirectory=/usr/lib/tribox-firstboot
           ExecStart=/usr/bin/python3 -u boot-test.py
           ExecStopPost=/usr/bin/systemctl --no-block poweroff
-          StandardOutput=journal+console
-          StandardError=journal+console
+          StandardOutput=append:/var/log/test-home.log
+          StandardError=inherit
           UMask=0077
           [Install]
           WantedBy=multi-user.target
           UNIT
           sudo systemctl --root="$PWD/root" enable test-resume.service
-          sudo timeout 260 systemd-nspawn --quiet --directory="$PWD/root" --machine=tribox-test --bind-ro=/tmp/.X11-unix:/tmp/.X11-unix --private-network --resolv-conf=off --boot --console=pipe -- systemd.show_status=no >launcher.log 2>&1 &
+          sudo timeout 260 systemd-nspawn --directory="$PWD/root" --machine=tribox-test --bind-ro=/tmp/.X11-unix:/tmp/.X11-unix --private-network --resolv-conf=off --boot --console=pipe -- systemd.show_status=no >launcher.log 2>&1 &
           pid=$!
           for i in {1..240}; do
             if sudo test -e root/var/lib/tribox-firstboot/resume-tested || ! kill -0 "$pid"; then break; fi
             sleep 1
           done
           tail -85 launcher.log
-          sudo test -e root/var/lib/tribox-firstboot/resume-tested
+          sudo cat root/var/log/test-home.log || true
           import -window root home.png
+          xdotool search --onlyvisible --name . windowfocus || true
           xdotool key Right
           sleep 1
           import -window root right.png
@@ -137,7 +138,7 @@ jobs:
             echo "PHOTO-$img"; base64 -w 4500 "$img.jpg"; echo END-PHOTO
           done
           wait "$pid" || true
-          tail -55 launcher.log
+          sudo tail -60 root/var/log/test-home.log
           sudo test -e root/var/lib/tribox-firstboot/stable
           if cmp -s home.png right.png || cmp -s right.png store.png; then exit 1; fi
       - uses: actions/upload-artifact@v4

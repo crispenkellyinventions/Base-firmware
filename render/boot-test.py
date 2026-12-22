@@ -19,4 +19,6 @@ try:
     assert s.run('systemctl','is-active','tribox-tv.service')=='active'
     (s.STATE/'stable').touch()
 finally:
+    import traceback
+    if sys.exc_info()[0]:traceback.print_exc()
     subprocess.run(['journalctl','-b','-u','tribox-tv.service','-n','55','--no-pager'])
