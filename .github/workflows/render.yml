@@ -1,0 +1,107 @@
+name: Render Tribox Home on ARM64
+on:
+  push:
+    paths: ['.github/workflows/render.yml','render/**']
+permissions:
+  contents: read
+jobs:
+  display:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: render
+          persist-credentials: false
+      - name: Verify R3 image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v0.5.0-r3 -p '*.img.xz'
+          echo 'f417e99a210e410a8f3abe5854436dc63add2b31700c6f00e3908ffb1f859835  Tribox-H5-0.5.0-r3.img.xz' | sha256sum -c -
+          xz -dc *.img.xz | dd of=root.img bs=1M iflag=fullblock skip=4 status=none
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xdotool imagemagick
+      - name: Install packages and test profile creation
+        run: |
+          set -euo pipefail
+          truncate -s 9G root.img
+          sudo e2fsck -fy root.img || test $? = 1
+          sudo resize2fs root.img
+          mkdir root
+          sudo mount -o loop root.img root
+          sudo mount -t proc proc root/proc
+          sudo mount -t sysfs -o ro sysfs root/sys
+          sudo mount --bind /dev root/dev
+          sudo rm -f root/etc/resolv.conf
+          sudo cp -L /etc/resolv.conf root/etc/resolv.conf
+          printf '#!/bin/sh\nexit 101\n' | sudo tee root/usr/sbin/policy-rc.d >/dev/null
+          sudo chmod +x root/usr/sbin/policy-rc.d
+          sudo mkdir -p root/var/lib/tribox-firstboot
+          sudo chmod 700 root/var/lib/tribox-firstboot
+          sudo chroot root /usr/bin/python3 -u - <<'PY'
+          import os,sys,subprocess,pathlib
+          os.umask(0o077)
+          os.chdir('/usr/lib/tribox-firstboot')
+          sys.path.insert(0,os.getcwd())
+          import setup as s
+          for p in pathlib.Path('/var/lib/apt/lists').glob('*_*'):
+              if p.is_file() and p.name.endswith(('_Packages','_InRelease')) and p.open('rb').read(1)==bytes(1):p.unlink()
+          def state(msg):print(msg)
+          def halt(msg):
+              print(msg)
+              if msg=='Reloading system services':raise SystemExit(0)
+          try:s.provision(halt,('Test','test@example.org','1234','','',False))
+          finally:
+              log=s.STATE/'install.log'
+              if log.exists():print(log.read_text(errors='replace')[-1500:])
+          PY
+          sudo chroot root test -e /var/lib/tribox-firstboot/packages-ok
+      - name: Start the shipped launcher on a virtual monitor
+        run: |
+          set -euo pipefail
+          export DISPLAY=:95
+          Xvfb :95 -screen 0 1280x720x24 -nolisten tcp -ac &
+          sleep 2
+          sudo mkdir -p root/tmp/.X11-unix
+          sudo mount --bind /tmp/.X11-unix root/tmp/.X11-unix
+          sudo chroot root sh -ec '
+            id tribox-tv
+            install -d -o tribox-tv -g tribox-tv -m 700 /run/tribox-tv /run/tribox-session
+            touch /var/lib/tribox-tv/image-setup-complete
+            cage -h || true
+            ls -l /usr/lib/tribox-tv
+            dpkg-query -W cage gir1.2-webkit2-4.1
+            command -v dbus-run-session
+          '
+          sudo chroot root runuser -u tribox-tv -- env DISPLAY=:95 XDG_RUNTIME_DIR=/run/tribox-session WLR_BACKENDS=x11 WLR_RENDERER=pixman GDK_BACKEND=wayland WEBKIT_DISABLE_DMABUF_RENDERER=1 XDG_SESSION_TYPE=wayland dbus-run-session -- cage -s -- /usr/bin/tribox-tv >launcher.log 2>&1 &
+          pid=$!
+          for i in {1..50}; do
+            if sudo test -e root/run/tribox-tv/visible || ! kill -0 "$pid"; then break; fi
+            sleep 1
+          done
+          sleep 2
+          tail -80 launcher.log
+          import -window root home.png
+          xdotool key Right
+          sleep 1
+          import -window root right.png
+          xdotool key Right Return
+          sleep 2
+          import -window root store.png
+          for img in home right store; do
+            convert "$img.png" -resize 700 -quality 72 "$img.jpg"
+            echo "PHOTO-$img"; base64 -w 4500 "$img.jpg"; echo END-PHOTO
+          done
+          sudo test -f root/run/tribox-tv/visible
+          kill -0 "$pid"
+          ! cmp -s home.png right.png
+          ! cmp -s right.png store.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screen
+          path: |
+            *.png
+            launcher.log
