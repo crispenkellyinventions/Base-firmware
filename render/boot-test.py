@@ -5,6 +5,11 @@ def fail(*a): raise AssertionError('Retry attempted another firmware download')
 s.fetch=fail
 def progress(msg):print(msg,flush=True)
 try:
+    import threading
+    def monitor():
+        time.sleep(11)
+        subprocess.run(['journalctl','-b','-n','65','--no-pager'])
+    threading.Thread(target=monitor,daemon=True).start()
     s.provision(progress,('Test','test@example.org','1234','','',False))
     assert json.loads(pathlib.Path('/var/lib/tribox-tv/.local/share/tribox-tv/owner.json').read_text())['name']=='Test'
     for service in ['NetworkManager.service','tribox-update.timer','tribox-tv.service']:
