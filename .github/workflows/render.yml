@@ -61,6 +61,7 @@ jobs:
       - name: Start the shipped launcher on a virtual monitor
         run: |
           set -euo pipefail
+          sudo install -m644 render/tribox.py root/usr/lib/tribox-tv/tribox.py
           export DISPLAY=:95
           Xvfb :95 -screen 0 1280x720x24 -nolisten tcp -ac &
           sleep 2
