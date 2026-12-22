@@ -91,6 +91,7 @@ jobs:
           [Service]
           StandardOutput=append:/var/log/home-service.log
           StandardError=inherit
+          RestrictNamespaces=yes
           StandardInput=null
           TTYPath=
           TTYReset=no
@@ -119,7 +120,7 @@ jobs:
           WantedBy=multi-user.target
           UNIT
           sudo systemctl --root="$PWD/root" enable test-resume.service
-          sudo timeout 260 systemd-nspawn --private-users=no --directory="$PWD/root" --machine=tribox-test --bind-ro=/tmp/.X11-unix:/tmp/.X11-unix --private-network --resolv-conf=off --boot --console=pipe -- systemd.show_status=no >launcher.log 2>&1 &
+          sudo timeout 260 systemd-nspawn --private-users=no --directory="$PWD/root" --machine=tribox-test --bind=/tmp/.X11-unix:/tmp/.X11-unix --private-network --resolv-conf=off --boot --console=pipe -- systemd.show_status=no >launcher.log 2>&1 &
           pid=$!
           for i in {1..240}; do
             if sudo test -e root/var/lib/tribox-firstboot/resume-tested || ! kill -0 "$pid"; then break; fi
@@ -128,6 +129,7 @@ jobs:
           tail -85 launcher.log
           sudo cat root/var/log/test-home.log || true
           sudo tail -55 root/var/log/home-service.log || true
+          sudo dmesg | grep -iE "bwrap|glycin" | tail -10 || true
           import -window root home.png
           xdotool search --onlyvisible --name . windowfocus || true
           xdotool key Right
