@@ -1,0 +1,146 @@
+name: H5 R4 ARM64 installation, recovery and Home checks
+on:
+  push:
+    branches: [h5-r4-recovery]
+    paths: ['.github/workflows/r4.yml', 'r4/**']
+permissions:
+  contents: write
+jobs:
+  install:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: r4
+          persist-credentials: false
+      - name: Restore exact R3 disk and verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.5.0-r3 -p '*.img.xz'
+          echo 'f417e99a210e410a8f3abe5854436dc63add2b31700c6f00e3908ffb1f859835  Tribox-H5-0.5.0-r3.img.xz' | sha256sum -c -
+          xz -d Tribox-H5-0.5.0-r3.img.xz
+          mv *.img card
+          echo '874158709a564f257a3302206b51c8d3b6267f0ac1dd8e05c4ecedab7146d7a9  card' | sha256sum -c -
+      - name: Install corrected setup and verify disk
+        run: |
+          set -euo pipefail
+          dd if=card of=root.img bs=1M skip=4 status=none
+          sudo debugfs -w -R 'rm /usr/lib/tribox-firstboot/setup.py' root.img
+          chmod 755 r4/setup_after.py
+          sudo debugfs -w -R 'write r4/setup_after.py /usr/lib/tribox-firstboot/setup.py' root.img
+          sudo debugfs -R 'cat /usr/lib/tribox-firstboot/setup.py' root.img | cmp - r4/setup_after.py
+          sudo e2fsck -fn root.img
+          dd if=root.img of=card bs=1M seek=4 conv=notrunc status=none
+          mv card Tribox-H5-0.5.0-r4.img
+          sha256sum Tribox-H5-0.5.0-r4.img
+          sudo apt-get update -qq
+          sudo apt-get install -y systemd-container
+      - name: Install packages and test profile creation
+        run: |
+          set -euo pipefail
+          truncate -s 9G root.img
+          sudo e2fsck -fy root.img || test $? = 1
+          sudo resize2fs root.img
+          mkdir root
+          sudo mount -o loop root.img root
+          sudo mount -t proc proc root/proc
+          sudo mount -t sysfs -o ro sysfs root/sys
+          sudo mount --bind /dev root/dev
+          sudo rm -f root/etc/resolv.conf
+          sudo cp -L /etc/resolv.conf root/etc/resolv.conf
+          printf '#!/bin/sh\nexit 101\n' | sudo tee root/usr/sbin/policy-rc.d >/dev/null
+          sudo chmod +x root/usr/sbin/policy-rc.d
+          sudo mkdir -p root/var/lib/tribox-firstboot
+          sudo chmod 700 root/var/lib/tribox-firstboot
+          sudo chroot root /usr/bin/python3 -u - <<'PY'
+          import os,sys,subprocess,pathlib
+          os.umask(0o077)
+          os.chdir('/usr/lib/tribox-firstboot')
+          sys.path.insert(0,os.getcwd())
+          import setup as s
+          for p in pathlib.Path('/var/lib/apt/lists').glob('*_*'):
+              if p.is_file() and p.name.endswith(('_Packages','_InRelease')) and p.open('rb').read(1)==bytes(1):p.unlink()
+          def state(msg):print(msg)
+          def halt(msg):
+              print(msg)
+              if msg=='Reloading system services':raise SystemExit(0)
+          try:s.provision(halt,('Test','test@example.org','1234','','',False))
+          finally:
+              log=s.STATE/'install.log'
+              if log.exists():print(log.read_text(errors='replace')[-1500:])
+          PY
+          sudo chroot root test -e /var/lib/tribox-firstboot/packages-ok
+          sudo umount root/dev root/proc root/sys
+          sudo rm root/usr/sbin/policy-rc.d
+      - name: Boot isolated systemd and resume through real service checks
+        run: |
+          set -euo pipefail
+          sudo cp r4/boot-test.py root/usr/lib/tribox-firstboot/
+          sudo systemctl --root="$PWD/root" mask armbian-resize-filesystem.service armbian-firstrun.service
+          sudo rm -f root/etc/systemd/system/multi-user.target.wants/tribox-firstboot.service
+          sudo tee root/etc/systemd/system/test-resume.service >/dev/null <<'UNIT'
+          [Unit]
+          After=basic.target dbus.service
+          Wants=dbus.service
+          [Service]
+          Type=oneshot
+          WorkingDirectory=/usr/lib/tribox-firstboot
+          ExecStart=/usr/bin/python3 -u boot-test.py
+          ExecStopPost=/usr/bin/systemctl --no-block poweroff
+          StandardOutput=journal+console
+          StandardError=journal+console
+          UMask=0077
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          sudo systemctl --root="$PWD/root" enable test-resume.service
+          sudo timeout 240 systemd-nspawn --quiet --directory="$PWD/root" --machine=tribox-test --private-network --resolv-conf=off --boot --console=pipe -- systemd.show_status=no || true
+          sudo test -f root/var/lib/tribox-firstboot/resume-tested
+      - name: Verify actual Home rendering on virtual ARM64 display
+        run: |
+          set -euo pipefail
+          sudo mount -t proc proc root/proc
+          sudo mount -t sysfs -o ro sysfs root/sys
+          sudo mount --bind /dev root/dev
+          trap 'sudo umount root/dev root/proc root/sys' EXIT
+          printf '#!/bin/sh\nexit 101\n' | sudo tee root/usr/sbin/policy-rc.d >/dev/null
+          sudo chmod +x root/usr/sbin/policy-rc.d
+          sudo chroot root apt-get -o Acquire::Retries=3 update -qq
+          sudo chroot root apt-get install -y --no-install-recommends xvfb xauth
+          sudo chroot root install -d -m 0700 -o tribox-tv -g tribox-tv /run/tribox-tv /run/tribox-test-user
+          sudo chroot root rm -f /run/tribox-tv/visible
+          sudo chroot root runuser -u tribox-tv -- env HOME=/var/lib/tribox-tv XDG_RUNTIME_DIR=/run/tribox-test-user GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- xvfb-run -a -s '-screen 0 1280x720x24' /bin/sh -c '
+            /usr/bin/tribox-tv --windowed > /tmp/tribox-r4-home.log 2>&1 &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true" EXIT
+            for i in $(seq 1 75); do
+              if test -f /run/tribox-tv/visible && kill -0 "$pid"; then
+                sleep 2
+                kill -0 "$pid"
+                exit 0
+              fi
+              kill -0 "$pid" || break
+              sleep 1
+            done
+            cat /tmp/tribox-r4-home.log
+            exit 1
+          '
+          sudo test -f root/run/tribox-tv/visible
+      - name: Compress original clean build and verify
+        run: |
+          set -euo pipefail
+          xz -T2 -3 -k Tribox-H5-0.5.0-r4.img
+          xz -dc Tribox-H5-0.5.0-r4.img.xz | cmp - Tribox-H5-0.5.0-r4.img
+          sha256sum Tribox-H5-0.5.0-r4.img.xz | tee Tribox-H5-0.5.0-r4.img.xz.sha256
+      - name: Publish and verify private download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create v0.5.0-r4 Tribox-H5-0.5.0-r4.img.xz Tribox-H5-0.5.0-r4.img.xz.sha256 --target "$GITHUB_SHA" --prerelease --title 'Tribox H5 R4 • installation recovery' --notes 'Installs verified Tribox 0.5.1 directly, accepts newer installed versions on retry, and preserves the R3 boot and Wi-Fi setup. Tested through service activation and actual Home rendering on a virtual ARM64 display. Physical H5 verification pending.'
+          mkdir verify
+          gh release download v0.5.0-r4 -p '*.img.xz' -D verify
+          cd verify
+          sha256sum -c ../Tribox-H5-0.5.0-r4.img.xz.sha256
