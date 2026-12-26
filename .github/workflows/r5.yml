@@ -1,0 +1,183 @@
+name: R5 diagnostic bootstrap candidate
+on:
+  push:
+    branches: [h5-r5-diagnostics]
+    paths: ['r5/**', '.github/workflows/r5.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify trace and complete-provision regression tests
+        run: |
+          python3 -m py_compile r5/setup_after.py
+          python3 -m unittest discover -s r5 -v
+      - name: Download and verify exact H5 R4 boot base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v0.5.0-r4 -p Tribox-H5-0.5.0-r4.img.xz
+          echo 'd98885a14fa9a1ae9b6ed32d0cd9efaba0e3d7f42c4024a20951fa9ad73c21b7  Tribox-H5-0.5.0-r4.img.xz' | sha256sum -c -
+          xz -d Tribox-H5-0.5.0-r4.img.xz
+          echo '6cc3ba6f419f49872b4e37fb3ec99303e64e86fee18878b50dbd0678e832d601  Tribox-H5-0.5.0-r4.img' | sha256sum -c -
+          mv Tribox-H5-0.5.0-r4.img Tribox-H5-0.5.0-r5-diagnostic.img
+      - name: Install R5 into the existing partition without changing bootloader
+        run: |
+          set -euo pipefail
+          image=Tribox-H5-0.5.0-r5-diagnostic.img
+          sfdisk --json "$image" > partition-before.json
+          python3 - <<'PY'
+          import json
+          p=json.load(open('partition-before.json'))['partitiontable']
+          assert p['sectorsize']==512
+          assert len(p['partitions'])==1 and p['partitions'][0]['start']==8192, p
+          PY
+          dd if="$image" bs=512 count=8192 status=none | sha256sum > boot-before.sha
+          loop=$(sudo losetup --find --show --partscan "$image")
+          mkdir image-root
+          trap 'if mountpoint -q image-root; then sudo umount image-root; fi; sudo losetup -d "$loop"' EXIT
+          sudo udevadm settle
+          rootdev="${loop}p1"
+          sudo test -b "$rootdev"
+          sudo mount "$rootdev" image-root
+          sudo test -f image-root/usr/lib/tribox-firstboot/setup.py
+          sudo install -o root -g root -m 0755 r5/setup_after.py image-root/usr/lib/tribox-firstboot/setup.py
+          sudo cmp r5/setup_after.py image-root/usr/lib/tribox-firstboot/setup.py
+          sudo mkdir -p image-root/etc/systemd/journald.conf.d image-root/var/log/journal
+          printf '[Journal]\nStorage=persistent\nSystemMaxUse=128M\nRuntimeMaxUse=32M\nForwardToConsole=no\n' | sudo tee image-root/etc/systemd/journald.conf.d/tribox-diagnostics.conf >/dev/null
+          sudo sync
+          sudo umount image-root
+          sudo e2fsck -fn "$rootdev"
+          sudo losetup -d "$loop"
+          trap - EXIT
+          sfdisk --json "$image" > partition-after.json
+          cmp partition-before.json partition-after.json
+          dd if="$image" bs=512 count=8192 status=none | sha256sum > boot-after.sha
+          cmp boot-before.sha boot-after.sha
+          sha256sum "$image" > raw-image.sha256
+      - name: Actual ARM64 package installation in a disposable root filesystem
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y systemd-container
+          dd if=Tribox-H5-0.5.0-r5-diagnostic.img of=root.img bs=1M skip=4 status=none
+          truncate -s 9G root.img
+          sudo e2fsck -fy root.img || test $? = 1
+          sudo resize2fs root.img
+          mkdir root
+          sudo mount -o loop root.img root
+          sudo mount -t proc proc root/proc
+          sudo mount -t sysfs -o ro sysfs root/sys
+          sudo mount --bind /dev root/dev
+          trap 'sudo umount -l root/dev root/proc root/sys || true' EXIT
+          sudo rm -f root/etc/resolv.conf
+          sudo cp -L /etc/resolv.conf root/etc/resolv.conf
+          printf '#!/bin/sh\nexit 101\n' | sudo tee root/usr/sbin/policy-rc.d >/dev/null
+          sudo chmod +x root/usr/sbin/policy-rc.d
+          sudo install -d -m 0700 root/var/lib/tribox-firstboot
+          sudo chroot root /usr/bin/python3 -u - <<'PY'
+          import os,sys,pathlib
+          os.umask(0o077)
+          os.chdir('/usr/lib/tribox-firstboot')
+          sys.path.insert(0,os.getcwd())
+          import setup as s
+          for p in pathlib.Path('/var/lib/apt/lists').glob('*_*'):
+              if p.is_file() and p.name.endswith(('_Packages','_InRelease')) and p.open('rb').read(1)==bytes(1):p.unlink()
+          def checkpoint(msg):
+              print(msg)
+              if msg=='Reloading system services':raise SystemExit(0)
+          try:s.provision(checkpoint)
+          finally:
+              log=s.STATE/'install.log'
+              if log.exists():print(log.read_text(errors='replace')[-1500:])
+          PY
+          sudo chroot root test -f /var/lib/tribox-firstboot/packages-ok
+          sudo chroot root apt-get -o Acquire::Retries=3 update -qq
+          sudo chroot root apt-get install -y --no-install-recommends xvfb xauth
+          sudo rm root/usr/sbin/policy-rc.d
+          sudo umount root/dev root/proc root/sys
+          trap - EXIT
+      - name: Run actual resume, service start and Home visibility in isolated ARM64 systemd
+        run: |
+          set -euo pipefail
+          sudo rm -f root/etc/systemd/system/multi-user.target.wants/tribox-firstboot.service
+          sudo systemctl --root="$PWD/root" mask armbian-resize-filesystem.service armbian-firstrun.service
+          sudo systemctl --root="$PWD/root" disable tribox-tv.service || true
+          sudo mkdir -p root/etc/systemd/system/tribox-tv.service.d
+          # These overrides are confined to the disposable test root.
+          # Xvfb substitutes for the hardware display; the real provision code starts
+          # the real TV service and must pass its actual wait-home visibility check.
+          sudo tee root/etc/systemd/system/tribox-tv.service.d/virtual-test.conf >/dev/null <<'UNIT'
+          [Unit]
+          ConditionPathExists=
+          Conflicts=
+          After=
+          After=dbus.service
+          [Service]
+          PAMName=
+          StandardInput=null
+          TTYPath=
+          TTYReset=no
+          TTYVTDisallocate=no
+          Environment=GDK_BACKEND=x11 XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR=/run/tribox-tv
+          ExecStartPre=
+          ExecStartPre=/usr/bin/rm -f /run/tribox-tv/visible
+          ExecStart=
+          ExecStart=/usr/bin/dbus-run-session -- /usr/bin/xvfb-run -a -s "-screen 0 1280x720x24" /usr/bin/tribox-tv --windowed
+          Restart=no
+          UNIT
+          sudo tee root/usr/lib/tribox-firstboot/test-complete.py >/dev/null <<'PY'
+          import setup as s
+          from pathlib import Path
+          def fail(*a):raise AssertionError('Resume attempted an unnecessary download')
+          s.fetch=fail
+          s.provision(print)
+          assert (s.STATE/'complete').is_file()
+          assert Path('/run/tribox-tv/visible').is_file()
+          assert s.run('systemctl','is-active','tribox-tv.service')=='active'
+          (s.STATE/'r5-resume-home-tested').touch()
+          PY
+          sudo tee root/etc/systemd/system/test-resume.service >/dev/null <<'UNIT'
+          [Unit]
+          After=basic.target dbus.service
+          Wants=dbus.service
+          [Service]
+          Type=oneshot
+          WorkingDirectory=/usr/lib/tribox-firstboot
+          ExecStart=/usr/bin/python3 -u test-complete.py
+          ExecStopPost=/usr/bin/systemctl --no-block poweroff
+          StandardOutput=journal+console
+          StandardError=journal+console
+          UMask=0077
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          sudo systemctl --root="$PWD/root" enable test-resume.service
+          sudo timeout 300 systemd-nspawn --quiet --directory="$PWD/root" --machine=tribox-r5-test --private-network --resolv-conf=off --boot --console=pipe -- systemd.show_status=no || true
+          sudo tail -n 15 root/var/lib/tribox-firstboot/diagnostics.jsonl
+          sudo test -f root/var/lib/tribox-firstboot/r5-resume-home-tested
+          sudo umount root
+      - name: Verify and compress candidate image
+        run: |
+          set -euo pipefail
+          sha256sum -c raw-image.sha256
+          image=Tribox-H5-0.5.0-r5-diagnostic.img
+          xz -T2 -3 -k "$image"
+          xz -dc "$image.xz" | cmp - "$image"
+          sha256sum "$image.xz" > "$image.xz.sha256"
+      - name: Upload verified candidate (not stable release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tribox-H5-R5-diagnostic-candidate
+          path: |
+            Tribox-H5-0.5.0-r5-diagnostic.img.xz
+            Tribox-H5-0.5.0-r5-diagnostic.img.xz.sha256
+            raw-image.sha256
+          compression-level: 0
+          if-no-files-found: error
