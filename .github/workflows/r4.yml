@@ -104,7 +104,7 @@ jobs:
           sudo mount -t proc proc root/proc
           sudo mount -t sysfs -o ro sysfs root/sys
           sudo mount --bind /dev root/dev
-          trap 'sudo umount root/dev root/proc root/sys' EXIT
+          trap 'sudo umount -l root/dev root/proc root/sys || true' EXIT
           printf '#!/bin/sh\nexit 101\n' | sudo tee root/usr/sbin/policy-rc.d >/dev/null
           sudo chmod +x root/usr/sbin/policy-rc.d
           sudo chroot root apt-get -o Acquire::Retries=3 update -qq
@@ -114,7 +114,7 @@ jobs:
           sudo chroot root runuser -u tribox-tv -- env HOME=/var/lib/tribox-tv XDG_RUNTIME_DIR=/run/tribox-test-user GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 dbus-run-session -- xvfb-run -a -s '-screen 0 1280x720x24' /bin/sh -c '
             /usr/bin/tribox-tv --windowed > /tmp/tribox-r4-home.log 2>&1 &
             pid=$!
-            trap "kill $pid 2>/dev/null || true" EXIT
+            trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
             for i in $(seq 1 75); do
               if test -f /run/tribox-tv/visible && kill -0 "$pid"; then
                 sleep 2
@@ -128,6 +128,7 @@ jobs:
             exit 1
           '
           sudo test -f root/run/tribox-tv/visible
+          echo "Home rendered successfully and the real launcher acknowledged visibility."
       - name: Compress original clean build and verify
         run: |
           set -euo pipefail
