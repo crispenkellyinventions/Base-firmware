@@ -1,0 +1,44 @@
+name: Verify published R4 partition table
+on:
+  push:
+    branches: [verify-r4-partitions]
+    paths: ['.github/workflows/verify-r4-partitions.yml']
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download published R4 and inspect actual disk
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release download v0.5.0-r4 -p 'Tribox-H5-0.5.0-r4.img.xz'
+          echo 'd98885a14fa9a1ae9b6ed32d0cd9efaba0e3d7f42c4024a20951fa9ad73c21b7  Tribox-H5-0.5.0-r4.img.xz' | sha256sum -c -
+          xz -d Tribox-H5-0.5.0-r4.img.xz
+          echo '6cc3ba6f419f49872b4e37fb3ec99303e64e86fee18878b50dbd0678e832d601  Tribox-H5-0.5.0-r4.img' | sha256sum -c -
+          fdisk -l Tribox-H5-0.5.0-r4.img
+          sfdisk --verify Tribox-H5-0.5.0-r4.img
+          sfdisk --json Tribox-H5-0.5.0-r4.img > partitions.json
+          cat partitions.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          image = Path("Tribox-H5-0.5.0-r4.img")
+          table = json.loads(Path("partitions.json").read_text())["partitiontable"]
+          sector = table["sectorsize"]
+          assert table["label"] in ("dos", "gpt"), table
+          assert table["partitions"], table
+          for p in table["partitions"]:
+              assert (p["start"] + p["size"]) * sector <= image.stat().st_size, p
+          with image.open("rb") as f:
+              f.seek(510)
+              assert f.read(2) == b"\x55\xaa", "Missing MBR signature"
+              root = next(p for p in table["partitions"] if p["start"]*sector==4*1024*1024)
+              f.seek(root["start"]*sector+1024+56)
+              assert f.read(2)==b"\x53\xef", "Missing ext4 superblock signature"
+          print("Verified partition table, partition boundaries, MBR signature and root filesystem on published R4.")
+          PY
