@@ -1,0 +1,46 @@
+name: Verify public R4 download and recovery access
+on:
+  push:
+    branches: [verify-r4-partitions]
+    paths: ['.github/workflows/verify-r4-public.yml']
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - name: Download exactly as an unauthenticated client
+        run: |
+          set -euo pipefail
+          env -u GH_TOKEN -u GITHUB_TOKEN curl --fail --location --retry 3 --output r4.img.xz 'https://github.com/crispenkellyinventions/Base-firmware/releases/download/v0.5.0-r4/Tribox-H5-0.5.0-r4.img.xz'
+          echo 'd98885a14fa9a1ae9b6ed32d0cd9efaba0e3d7f42c4024a20951fa9ad73c21b7  r4.img.xz' | sha256sum -c -
+          xz --decompress --keep r4.img.xz
+          echo '6cc3ba6f419f49872b4e37fb3ec99303e64e86fee18878b50dbd0678e832d601  r4.img' | sha256sum -c -
+          sfdisk --verify r4.img
+          sfdisk --json r4.img
+      - name: Inspect the published base image for local and SSH recovery access
+        run: |
+          set -euo pipefail
+          mkdir root
+          sudo mount -o loop,ro,offset=4194304 r4.img root
+          trap 'sudo umount root' EXIT
+          echo 'SSH server and configuration presence'
+          for f in usr/sbin/sshd etc/ssh/sshd_config usr/lib/systemd/system/ssh.service usr/lib/systemd/system/ssh.socket; do
+            if sudo test -e "root/$f"; then echo "Present: $f"; else echo "Missing: $f"; fi
+          done
+          echo 'SSH and console unit enablement'
+          sudo systemctl --root="$PWD/root" list-unit-files 'ssh*' 'sshd*' 'getty*' 'tribox-firstboot*' --no-pager
+          for unit in ssh.service ssh.socket getty@tty2.service tribox-firstboot.service; do
+            printf '%s: ' "$unit"
+            sudo systemctl --root="$PWD/root" is-enabled "$unit" || true
+          done
+          echo 'Explicit SSH listener and authentication policy'
+          if sudo test -e root/etc/ssh/sshd_config; then
+            sudo grep -hEi '^[[:space:]]*(Port|ListenAddress|PermitRootLogin|PasswordAuthentication|PubkeyAuthentication|AuthenticationMethods|Include)[[:space:]]' root/etc/ssh/sshd_config root/etc/ssh/sshd_config.d/*.conf 2>/dev/null || true
+          fi
+          echo 'First-boot dependency and terminal configuration'
+          if sudo test -e root/etc/systemd/system/tribox-firstboot.service; then
+            sudo grep -E '^(After|Before|Wants|Requires|Conflicts|TTYPath|ExecStart|ConditionPathExists)=' root/etc/systemd/system/tribox-firstboot.service || true
+          fi
+          echo 'Public download and base image inspection completed.'
